@@ -1,0 +1,253 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p src/app/src/main/java/com/example/multiprofile
+          cd src
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MultiChromeManager"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.multiprofile"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.multiprofile"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.webkit:webkit:1.12.1")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application
+                  android:label="Multi Chrome Manager"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/multiprofile/MainActivity.kt <<'EOF'
+          package com.example.multiprofile
+
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.*
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.webkit.ProfileStore
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+
+          class MainActivity : AppCompatActivity() {
+
+              private val webViews = linkedMapOf<String, WebView>()
+              private val buttons = linkedMapOf<String, Button>()
+              private lateinit var container: FrameLayout
+              private lateinit var list: LinearLayout
+              private lateinit var topBar: LinearLayout
+              private lateinit var urlInput: EditText
+              private var selected: String? = null
+              private var fullscreen = false
+              private val prefs by lazy { getSharedPreferences("profiles", MODE_PRIVATE) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+                  // ---- Master bar ----
+                  topBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 8) }
+                  urlInput = EditText(this).apply { hint = "https://www.example.com"; setSingleLine() }
+                  val runAll = Button(this).apply {
+                      text = "RUN ALL PROFILES"
+                      setOnClickListener { runAll() }
+                  }
+                  val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val add1 = Button(this).apply { text = "+1"; setOnClickListener { addProfile() } }
+                  val add5 = Button(this).apply { text = "+5"; setOnClickListener { repeat(5) { addProfile() } } }
+                  val delAll = Button(this).apply { text = "Delete all"; setOnClickListener { confirmDeleteAll() } }
+                  val full = Button(this).apply { text = "⛶"; setOnClickListener { toggleFullscreen() } }
+                  listOf(add1, add5, delAll, full).forEach {
+                      actions.addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                  }
+                  topBar.addView(urlInput); topBar.addView(runAll); topBar.addView(actions)
+
+                  // ---- Body: profile list (left) + browser (right) ----
+                  val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val scroll = ScrollView(this).apply { addView(list) }
+                  container = FrameLayout(this)
+                  body.addView(scroll, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.28f))
+                  body.addView(container, LinearLayout.LayoutParams(0, MATCH_PARENT, 0.72f))
+
+                  root.addView(topBar)
+                  root.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                  setContentView(root)
+
+                  // Restore saved profiles (cookies/logins stay in each profile)
+                  val saved = prefs.getStringSet("names", emptySet())!!.sortedBy { it.removePrefix("profile_").toInt() }
+                  saved.forEach { createProfileUi(it) }
+                  if (saved.isEmpty()) repeat(2) { addProfile() }
+                  select(webViews.keys.first())
+              }
+
+              private fun addProfile() {
+                  val next = (prefs.getInt("counter", 0)) + 1
+                  prefs.edit().putInt("counter", next).apply()
+                  val name = "profile_$next"
+                  createProfileUi(name)
+                  saveNames()
+                  if (selected == null) select(name)
+              }
+
+              private fun createProfileUi(name: String) {
+                  val wv = WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      webViewClient = WebViewClient()
+                      visibility = View.GONE
+                  }
+                  // Must be set BEFORE loading anything
+                  if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                      ProfileStore.getInstance().getOrCreateProfile(name)
+                      WebViewCompat.setProfile(wv, name)
+                  } else {
+                      Toast.makeText(this, "Update Android System WebView for isolated profiles", Toast.LENGTH_LONG).show()
+                  }
+                  container.addView(wv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                  webViews[name] = wv
+
+                  val label = "Profile " + name.removePrefix("profile_")
+                  val b = Button(this).apply {
+                      text = label
+                      isAllCaps = false
+                      setOnClickListener { select(name) }
+                      setOnLongClickListener { confirmDelete(name, label); true } // long-press = delete one
+                  }
+                  list.addView(b, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                  buttons[name] = b
+              }
+
+              private fun select(name: String) {
+                  selected = name
+                  webViews.forEach { (n, wv) -> wv.visibility = if (n == name) View.VISIBLE else View.GONE }
+                  buttons.forEach { (n, b) -> b.alpha = if (n == name) 1f else 0.55f }
+              }
+
+              private fun runAll() {
+                  var url = urlInput.text.toString().trim()
+                  if (url.isEmpty()) return
+                  if (!url.startsWith("http")) url = "https://$url"
+                  webViews.values.forEach { it.loadUrl(url) }
+              }
+
+              private fun toggleFullscreen() {
+                  fullscreen = !fullscreen
+                  list.visibility = if (fullscreen) View.GONE else View.VISIBLE
+                  (list.parent as View).visibility = list.visibility
+                  topBar.visibility = if (fullscreen) View.GONE else View.VISIBLE
+                  // Back button exits fullscreen (see onBackPressed below)
+              }
+
+              private fun confirmDelete(name: String, label: String) {
+                  AlertDialog.Builder(this).setTitle("Delete $label?")
+                      .setPositiveButton("Delete") { _, _ -> deleteProfile(name) }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun confirmDeleteAll() {
+                  AlertDialog.Builder(this).setTitle("Delete ALL profiles?")
+                      .setPositiveButton("Delete all") { _, _ -> webViews.keys.toList().forEach { deleteProfile(it) } }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun deleteProfile(name: String) {
+                  webViews.remove(name)?.let { container.removeView(it); it.destroy() }
+                  buttons.remove(name)?.let { list.removeView(it) }
+                  try {
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE))
+                          ProfileStore.getInstance().deleteProfile(name) // wipes cookies, logins, cache
+                  } catch (e: Exception) { /* profile may still be in use; ignore */ }
+                  saveNames()
+                  if (selected == name) { selected = null; webViews.keys.firstOrNull()?.let { select(it) } }
+              }
+
+              private fun saveNames() = prefs.edit().putStringSet("names", webViews.keys.toSet()).apply()
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  val wv = selected?.let { webViews[it] }
+                  when {
+                      fullscreen -> toggleFullscreen()
+                      wv != null && wv.canGoBack() -> wv.goBack()
+                      else -> super.onBackPressed()
+                  }
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug
+        working-directory: src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: src/app/build/outputs/apk/debug/app-debug.apk
