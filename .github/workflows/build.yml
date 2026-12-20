@@ -79,20 +79,15 @@ jobs:
 
           import android.annotation.SuppressLint
           import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
           import android.view.View
           import android.view.ViewGroup.LayoutParams.MATCH_PARENT
           import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-          import android.webkit.WebResourceError
-          import android.webkit.WebResourceRequest
           import android.webkit.WebView
           import android.webkit.WebViewClient
           import android.widget.*
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.webkit.ProfileStore
-          import androidx.webkit.WebSettingsCompat
           import androidx.webkit.WebViewCompat
           import androidx.webkit.WebViewFeature
 
@@ -115,22 +110,9 @@ jobs:
               private lateinit var list: LinearLayout
               private lateinit var topBar: LinearLayout
               private lateinit var urlInput: EditText
-              private lateinit var parBtn: Button
-              private lateinit var imgBtn: Button
               private var selected: String? = null
               private var fullscreen = false
               private val prefs by lazy { getSharedPreferences("profiles", MODE_PRIVATE) }
-
-              // ---- Staged loading ----
-              private val parOptions = listOf(1, 2, 3, 5, 20)
-              private var maxParallel = 3
-              private var blockImages = false
-              private var pendingUrl = ""
-              private var active = 0
-              private val queue = ArrayDeque<String>()
-              private val loading = mutableSetOf<String>()
-              private val timeouts = mutableMapOf<String, Runnable>()
-              private val handler = Handler(Looper.getMainLooper())
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -152,14 +134,7 @@ jobs:
                   listOf(add1, add5, delAll, full).forEach {
                       actions.addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                   }
-                  val actions2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  parBtn = Button(this).apply { isAllCaps = false; setOnClickListener { cycleParallel() } }
-                  imgBtn = Button(this).apply { isAllCaps = false; setOnClickListener { toggleImages() } }
-                  listOf(parBtn, imgBtn).forEach {
-                      actions2.addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                  }
-                  updateOptionButtons()
-                  topBar.addView(urlInput); topBar.addView(runAll); topBar.addView(actions); topBar.addView(actions2)
+                  topBar.addView(urlInput); topBar.addView(runAll); topBar.addView(actions)
 
                   // ---- Body: profile list (left) + browser (right) ----
                   val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -194,7 +169,6 @@ jobs:
                   val wv = WebView(this).apply {
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
-                      settings.blockNetworkImage = blockImages
                       // ---- Desktop mode ----
                       settings.userAgentString = DESKTOP_UA
                       settings.useWideViewPort = true
@@ -202,10 +176,6 @@ jobs:
                       settings.setSupportZoom(true)
                       settings.builtInZoomControls = true
                       settings.displayZoomControls = false
-                      // ---- Do not send the X-Requested-With (app name) header ----
-                      if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
-                          WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
-                      }
                       webViewClient = object : WebViewClient() {
                           override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                               view?.evaluateJavascript(FORCE_DESKTOP_JS, null)
@@ -213,10 +183,6 @@ jobs:
                           override fun onPageFinished(view: WebView?, url: String?) {
                               view?.evaluateJavascript(FORCE_DESKTOP_JS, null)
                               if (name == selected) urlInput.setText(url)
-                              finish(name)
-                          }
-                          override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                              if (request.isForMainFrame) finish(name)
                           }
                       }
                       visibility = View.GONE
@@ -249,63 +215,12 @@ jobs:
                   buttons.forEach { (n, b) -> b.alpha = if (n == name) 1f else 0.55f }
               }
 
-              // ---- Run all: load a few at a time, selected profile first ----
               private fun runAll() {
                   var url = urlInput.text.toString().trim()
                   if (url.isEmpty()) return
                   url = url.replace("https://https//", "https://").replace("http://http//", "http://")
                   if (!url.startsWith("http")) url = "https://$url"
-                  pendingUrl = url
-                  queue.clear()
-                  loading.toList().forEach { webViews[it]?.stopLoading(); finish(it) }
-                  val order = webViews.keys.toMutableList()
-                  selected?.let { order.remove(it); order.add(0, it) }
-                  order.forEach { setStatus(it, "…"); queue.addLast(it) }
-                  pump()
-              }
-
-              private fun pump() {
-                  while (active < maxParallel && queue.isNotEmpty()) {
-                      val n = queue.removeFirst()
-                      val wv = webViews[n] ?: continue
-                      loading.add(n)
-                      active++
-                      setStatus(n, "⏳")
-                      val t = Runnable { finish(n) }
-                      timeouts[n] = t
-                      handler.postDelayed(t, 30000)
-                      wv.loadUrl(pendingUrl)
-                  }
-              }
-
-              private fun finish(n: String) {
-                  if (!loading.remove(n)) return
-                  timeouts.remove(n)?.let { handler.removeCallbacks(it) }
-                  active--
-                  setStatus(n, "✓")
-                  pump()
-              }
-
-              private fun setStatus(n: String, s: String) {
-                  buttons[n]?.text = "Profile " + n.removePrefix("profile_") + " " + s
-              }
-
-              private fun cycleParallel() {
-                  val i = parOptions.indexOf(maxParallel)
-                  maxParallel = parOptions[(i + 1) % parOptions.size]
-                  updateOptionButtons()
-                  pump()
-              }
-
-              private fun toggleImages() {
-                  blockImages = !blockImages
-                  webViews.values.forEach { it.settings.blockNetworkImage = blockImages }
-                  updateOptionButtons()
-              }
-
-              private fun updateOptionButtons() {
-                  parBtn.text = if (maxParallel >= 20) "Parallel: All" else "Parallel: $maxParallel"
-                  imgBtn.text = if (blockImages) "Images: OFF" else "Images: ON"
+                  webViews.values.forEach { it.loadUrl(url) }
               }
 
               private fun toggleFullscreen() {
@@ -329,8 +244,6 @@ jobs:
               }
 
               private fun deleteProfile(name: String) {
-                  queue.remove(name)
-                  finish(name)
                   webViews.remove(name)?.let { container.removeView(it); it.destroy() }
                   buttons.remove(name)?.let { list.removeView(it) }
                   try {
