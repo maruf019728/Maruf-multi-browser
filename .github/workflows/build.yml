@@ -92,6 +92,7 @@ jobs:
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.webkit.ProfileStore
+          import androidx.webkit.WebSettingsCompat
           import androidx.webkit.WebViewCompat
           import androidx.webkit.WebViewFeature
 
@@ -201,6 +202,10 @@ jobs:
                       settings.setSupportZoom(true)
                       settings.builtInZoomControls = true
                       settings.displayZoomControls = false
+                      // ---- Do not send the X-Requested-With (app name) header ----
+                      if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                          WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                      }
                       webViewClient = object : WebViewClient() {
                           override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                               view?.evaluateJavascript(FORCE_DESKTOP_JS, null)
